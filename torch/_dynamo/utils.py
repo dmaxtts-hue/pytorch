@@ -3458,6 +3458,10 @@ def to_subclass(t: Any, cls: type) -> Any:
 dict_getitem = dict.__getitem__
 
 
+def dict_key_list(d: dict[K, V]) -> list[K]:
+    return list(dict.keys(d))
+
+
 @torch.fx.wrap
 def dict_keys_getitem(d: dict[Any, Any], n: int) -> Any:
     # Use dict.keys() to match the iteration order of PyDict_Next used by
@@ -3621,7 +3625,7 @@ def iter_contains(
     search: VariableTracker,
     tx: InstructionTranslatorBase,
 ) -> VariableTracker:
-    from .variables import ConstantVariable
+    from .variables import ConstantVariable, FrozenDictVariable
     from .variables.object_protocol import generic_richcompare_bool
 
     items = list(items)
@@ -3632,6 +3636,7 @@ def iter_contains(
     # or raise), so fall through to the per-element richcompare loop otherwise.
     if search.is_python_constant() and all(x.is_python_constant() for x in items):
         search_val = search.as_python_constant()
+        FrozenDictVariable.guard_nan_search(tx, items, search, search_val)
         found_const = any(
             x.as_python_constant() is search_val or x.as_python_constant() == search_val
             for x in items
