@@ -4209,6 +4209,37 @@ class FunctoolsPartialVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if torch._has_frozendict:
+            # Inlining can bypass __call__ or pass a Placeholder as a real argument.
+            target = self.func
+            while isinstance(
+                target,
+                (variables.MethodWrapperVariable, variables.BoundBuiltinMethodVariable),
+            ):
+                target = target.obj
+                if isinstance(
+                    target,
+                    (variables.FrozenDictVariable, variables.FrozenDictBuiltinVariable),
+                ):
+                    variables.FrozenDictVariable.unsupported(
+                        "partial of frozendict method"
+                    )
+            if (
+                isinstance(
+                    target,
+                    (
+                        variables.MethodDescriptorVariable,
+                        variables.WrapperDescriptorVariable,
+                    ),
+                )
+                and target.descriptor.__objclass__ is torch._frozendict
+            ):
+                variables.FrozenDictVariable.unsupported(
+                    "partial of frozendict descriptor"
+                )
+        if torch._has_frozendict and self.keywords:
+            # Keyword names lose their runtime identity when a partial is inlined.
+            tx.output.untracked_keyword_ids.update(map(id, self.keywords))
         merged_args = self.args + args
         merged_kwargs = {**self.keywords, **kwargs}
         return self.func.call_function(tx, merged_args, merged_kwargs)

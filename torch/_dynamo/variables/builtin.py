@@ -654,7 +654,14 @@ class TypeVariable(VariableTracker):
         try:
             attr = getattr(fn, name)
         except AttributeError as e:
-            raise_observed_exception(AttributeError, tx, args=list(e.args))
+            raise_observed_exception(
+                AttributeError,
+                tx,
+                args=list(e.args),
+                kwargs={"name": ConstantVariable.create(e.name), "obj": self}
+                if e.obj is fn
+                else None,
+            )
         if is_torch_class(fn):
             # Torch types keep their trace-rule path through GetAttrVariable.
             return variables.GetAttrVariable(
@@ -3505,11 +3512,42 @@ class DictBuiltinVariable(TypeVariable):
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker:
-        return tx.inline_user_function_return(
+        result = tx.inline_user_function_return(
             VariableTracker.build(tx, polyfills.dict_fromkeys),
             [user_cls, *args],
             kwargs,
         )
+        if isinstance(result, variables.FrozenDictVariable):
+            variables.FrozenDictVariable.unsupported("frozen dict.fromkeys result")
+        return result
+
+
+class FrozenDictBuiltinVariable(TypeVariable):
+    if torch._has_frozendict:
+        _fn = torch._frozendict
+
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return variables.FrozenDictVariable.construct(tx, args, kwargs)
+
+    tp_methods = {
+        "fromkeys": Method(
+            lambda *_: variables.FrozenDictVariable.unsupported("fromkeys")
+        )
+    }
+
+    def tp_new_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # Unlike frozendict(d), an explicit __new__ allocates a fresh object.
+        variables.FrozenDictVariable.unsupported("frozendict.__new__")
 
 
 class IterBuiltinVariable(BuiltinVariable):

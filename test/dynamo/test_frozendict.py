@@ -1,0 +1,224 @@
+# Owner(s): ["module: dynamo"]
+
+import operator
+import unittest
+
+import torch
+import torch._dynamo.test_case
+from torch._dynamo.testing import CompileCounter
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+    subtest,
+)
+
+
+if torch._has_frozendict:
+    from builtins import frozendict
+    from functools import partial, Placeholder
+
+
+@unittest.skipUnless(torch._has_frozendict, "requires builtins.frozendict")
+@instantiate_parametrized_tests
+class FrozenDictTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def assert_frozen_items(self, result, expected):
+        self.assertIs(type(result), frozendict)
+        self.assertEqual(list(result.items()), list(expected))
+
+    def assert_fallback(self, fn, *args):
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Unsupported frozendict operation"
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(*args)
+        result = torch.compile(fn, backend="eager")(*args)
+        self.assertEqual(result, fn(*args))
+        return result
+
+    def test_tensor_membership(self):
+        def fn(tensor, probe):
+            d = frozendict(a=tensor)
+            try:
+                return probe + 1, probe in (d["a"],)
+            except RuntimeError:
+                return probe - 1, False
+
+        x = torch.ones(2)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        for probe in (x, x.clone()):
+            result, found = compiled(x, probe)
+            expected, present = fn(x, probe)
+            self.assertEqual(result, expected)
+            self.assertIs(found, present)
+            if probe is x:
+                self.assertEqual(counter.frame_count, 1)
+
+    def test_member_global_alias(self):
+        global _frozen_tensor
+        _frozen_tensor = torch.ones(1)
+        self.addCleanup(globals().pop, "_frozen_tensor")
+
+        def fn(x):
+            return x + (frozendict(a=x)["a"] is _frozen_tensor)
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for x in (_frozen_tensor, _frozen_tensor.clone()):
+            self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_construction_and_reads(self):
+        def fn(x):
+            d = frozendict(a=x + 1, b=x)
+            lookups = d["a"] + d.get("b"), d.get("missing", x), d.get("missing")
+            membership = "a" in d, "missing" in d
+            return d, lookups, membership, len(d), bool(frozendict())
+
+        x = torch.randn(3)
+        result, *reads = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        expected, *expected_reads = fn(x)
+        self.assert_frozen_items(result, expected.items())
+        self.assertIs(result["b"], x)
+        self.assertEqual(reads, expected_reads)
+
+    def test_reconstruct_after_builtin_rebind(self):
+        make = frozendict
+        counter = CompileCounter()
+
+        @torch.compile(backend=counter, fullgraph=True)
+        def fn(x):
+            return make(a=x + 1)
+
+        x = torch.ones(1)
+        self.assertIs(type(fn(x)), make)
+        with unittest.mock.patch("builtins.frozendict", dict):
+            self.assert_frozen_items(fn(x), [("a", x + 1)])
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_missing_key(self):
+        def fn(x):
+            try:
+                return frozendict(a=x)["missing"]
+            except KeyError as error:
+                return x + 1, error.args
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize(
+        "mutate",
+        [
+            subtest(lambda d, x: operator.setitem(d, "a", x + 1), name="setitem"),
+            subtest(lambda d, x: operator.delitem(d, "a"), name="delitem"),
+        ],
+    )
+    def test_immutable(self, mutate):
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x):
+            d = frozendict(a=x)
+            try:
+                mutate(d, x)
+            except TypeError:
+                return d["a"] + 2
+
+        x = torch.randn(3)
+        self.assertEqual(fn(x), x + 2)
+
+    @parametrize("on_type", [False, True])
+    def test_update_missing(self, on_type):
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x):
+            d = frozendict()
+            target = type(d) if on_type else d
+            try:
+                target.update(a=x)
+            except AttributeError as e:
+                return x + 1, e.name, e.obj is target
+
+        x = torch.randn(2)
+        self.assertEqual(fn(x), (x + 1, "update", True))
+
+    def test_dict_fromkeys_frozen_result(self):
+        class Mapping(dict):
+            def __new__(cls, data=None):
+                return frozendict() if data is None else frozendict(data)
+
+        def fn(x):
+            try:
+                return Mapping.fromkeys(["b", "a", "b"], x + 1)
+            except (TypeError, NotImplementedError):
+                return None
+
+        result = self.assert_fallback(fn, torch.ones(1))
+        self.assertIs(type(result), frozendict)
+        self.assertEqual(list(result), ["b", "a"])
+        self.assertIs(result["b"], result["a"])
+
+    @parametrize("target", ["constructor", "call", "nested"])
+    def test_partial_call_override(self, target):
+        class Factory(partial):
+            def __call__(self):
+                return frozendict(a=torch.tensor(7), b=torch.tensor(8))
+
+        def fn(x, make):
+            return x + len(make())
+
+        make = {
+            "constructor": Factory(frozendict),
+            "call": Factory(frozendict.__call__),
+            "nested": Factory(frozendict.__call__.__call__),
+        }[target]
+        self.assert_fallback(fn, torch.ones(1), make)
+
+    def test_partial_unbound_method(self):
+        def fn(x, get):
+            try:
+                return x + get(frozendict(a=x))
+            except TypeError:
+                return x - 1
+
+        get = partial(frozendict.get, Placeholder, "a")
+        self.assert_fallback(fn, torch.ones(1), get)
+
+    @parametrize("factory", ["direct", "call", "partial", "wrapped"])
+    def test_duplicate_proxy_keyword(self, factory):
+        make = {
+            "direct": frozendict,
+            "call": frozendict.__call__,
+            "partial": partial(frozendict),
+            "wrapped": partial(frozendict).__call__,
+        }[factory]
+
+        def fn(x, d):
+            try:
+                return make(a=x + 1, **d.keys().mapping)["a"]
+            except TypeError:
+                return x - 1
+
+        x = torch.ones(1)
+        self.assert_fallback(fn, x, dict(a=x))
+
+    @parametrize(
+        "op",
+        [
+            hash,
+            repr,
+            set,
+            frozenset,
+            subtest(lambda d: tuple(reversed(d)), name="reversed"),
+        ],
+        name_fn=lambda op: op.__name__,
+    )
+    def test_unsupported_operations(self, op):
+        self.assert_fallback(lambda x: (x + 1, op(frozendict(a=x))), torch.ones(1))
+
+    def test_input_fallback(self):
+        x = torch.ones(1)
+        self.assert_fallback(lambda x, d: x + d["a"], x, frozendict(a=x))
+
+
+if __name__ == "__main__":
+    torch._dynamo.test_case.run_tests()
