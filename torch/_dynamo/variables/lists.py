@@ -572,6 +572,8 @@ class BaseListVariable(VariableTracker):
         ):
             # Like CPython, only exact dicts and sets skip __iter__; user
             # subclasses (UserDefinedDict/SetVariable) take the generic path.
+            if isinstance(args[0], ConstDictVariable):
+                args[0].mark_keys_copied()
             items = [item.vt for item in args[0].items]
             self.items.extend(items)
         elif isinstance(args[0], ConstantVariable):

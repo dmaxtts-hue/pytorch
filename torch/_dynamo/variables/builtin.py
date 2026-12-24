@@ -3457,6 +3457,8 @@ class DictBuiltinVariable(TypeVariable):
         check_positional(tx, "fromkeys", len(args), 1, 2)
         # Mirrors the stored-hash fast path in CPython's _PyDict_FromKeys.
         if pydict_checkexact(args[0]) or pyanyset_checkexact(args[0]):
+            if isinstance(args[0], ConstDictVariable):
+                args[0].mark_keys_copied()
             value = args[1] if len(args) == 2 else ConstantVariable.create(None)
             return ConstDictVariable(
                 dict.fromkeys(args[0].items.keys(), value),  # type: ignore[arg-type]

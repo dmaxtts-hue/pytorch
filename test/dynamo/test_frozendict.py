@@ -3,7 +3,7 @@
 import operator
 import sys
 import unittest
-from collections import deque, namedtuple, OrderedDict
+from collections import defaultdict, deque, namedtuple, OrderedDict
 
 import torch
 import torch._dynamo.test_case
@@ -797,6 +797,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             "setdefault",
             "init",
             "init_items",
+            subtest(lambda d: d, name="direct"),
             subtest(lambda d: d.items(), name="items"),
             subtest(lambda d: d.keys().mapping, name="proxy"),
             subtest(lambda d: iter(d.items()), name="iterator"),
@@ -839,6 +840,8 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             subtest(lambda d: dict(zip(d, [d[123456]])), name="zip"),
             subtest(dict, name="dict"),
             subtest(lambda d: dict(d.items()), name="items"),
+            subtest(lambda d: {} | d, name="union"),
+            subtest(lambda d: {**d}, name="unpack"),
         ],
     )
     def test_update_materialized_keys(self, entries):
@@ -1094,14 +1097,16 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assert_fallback(lambda x, d: x + len(d), x, mapping)
         self.assertEqual(key.calls, 0)
 
-        def compare(d, k):
-            return d["a"] + 1, d.__eq__(k)
-
-        counter = CompileCounter()
-        result = torch.compile(compare, backend=counter)(frozendict(a=x), keys)
-        self.assertEqual(result, (x + 1, NotImplemented))
-        self.assertEqual(key.calls, 0)
-        self.assertEqual(counter.frame_count, 0)
+        for fn in (
+            lambda d, k: (d["a"] + 1, d.__eq__(k)),
+            lambda d, k: (d["a"] + 1, d.__or__(k)),
+            lambda d, k: (d["a"] + 1, d.__ror__(k)),
+        ):
+            counter = CompileCounter()
+            result = torch.compile(fn, backend=counter)(frozendict(a=x), keys)
+            self.assertEqual(result, (x + 1, NotImplemented))
+            self.assertEqual(key.calls, 0)
+            self.assertEqual(counter.frame_count, 0)
 
         def order(d, k):
             try:
@@ -1200,6 +1205,164 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "frozendict hash"):
             fn.aot_compile(((torch.ones(1),), {}))
+
+    @parametrize_mapping_type
+    def test_union(self, mapping_type):
+        def fn(d, other):
+            unions = d | other, other | d, d.__or__(other), d.__ror__(other)
+            return d["a"] + 1, d.copy(), unions
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        d = frozendict(a=torch.ones(2), b=2)
+        for keys in ("bc", "cb"):
+            other = mapping_type.fromkeys(keys, torch.randn(2))
+            result, copy, unions = compiled(d, other)
+            _, _, expected_unions = fn(d, other)
+            self.assertEqual(result, d["a"] + 1)
+            self.assertIs(copy, d)
+            for actual, expected in zip(unions, expected_unions, strict=True):
+                self.assertIs(type(actual), type(expected))
+                self.assertEqual(list(actual.items()), list(expected.items()))
+                self.assertIs(actual["c"], other["c"])
+
+    @parametrize("op", ["union", "union_copy", "update_copy"])
+    def test_merge_key_sources(self, op):
+        def fn(x, d):
+            if op == "update_copy":
+                result = d.copy()
+                result.update(frozendict(extra=x))
+            else:
+                result = frozendict() | (d.copy() if op == "union_copy" else d)
+            return x + result[next(iter(result))], tuple(result)
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=op == "union")
+        x = torch.ones(1)
+        for reverse in (False, True, True):
+            key = int("123456")
+            d = {"b": x + 4, key: x} if reverse else {key: x, "b": x + 4}
+            value, keys = compiled(x, d)
+            self.assertEqual((value, keys), fn(x, d))
+            for actual, expected in zip(keys[: len(d)], d, strict=True):
+                self.assertIs(actual, expected)
+
+    def test_empty_union(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(d):
+            return d["a"] + 1, d | {}, frozendict() | d, dict.__ror__({}, d)
+
+        d = frozendict(a=torch.ones(2))
+        _, left, right, fresh = fn(d)
+        self.assertIs(left, d)
+        self.assertIs(right, d)
+        self.assertIsNot(fresh, d)
+        self.assertIs(type(fresh), frozendict)
+        self.assertIs(fresh["a"], d["a"])
+
+    def test_union_fallback(self):
+        d = frozendict(a=torch.ones(2))
+        self.assert_fallback(lambda d: (d["a"] + 1, d | {("b",): 1}), d)
+
+    @parametrize(
+        "mapping_type", [OrderedDict, defaultdict], name_fn=lambda cls: cls.__name__
+    )
+    @parametrize("method", ["__or__", "__ror__"], name_fn=lambda name: name.strip("_"))
+    def test_union_subclass_fallback(self, mapping_type, method):
+        def fn(d, other):
+            return d["a"] + 1, getattr(other, method)(d)
+
+        self.assert_fallback(fn, frozendict(a=torch.ones(2)), mapping_type())
+
+    @parametrize(
+        "entries",
+        [
+            subtest(lambda d: d, name="direct"),
+            subtest(lambda d: d.items(), name="items"),
+            subtest(lambda d: d.keys().mapping, name="proxy"),
+            subtest(None, name="inplace_union"),
+        ],
+    )
+    def test_dict_update(self, entries):
+        def fn(dst, src):
+            if entries is None:
+                dst |= src
+                result = None
+            else:
+                result = dst.update(entries(src), extra=src[123456] + 1)
+            # Iterating dst here would mask a missing writeback order guard.
+            return result, dst[123456] + 1
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.randn(2)
+        src = frozendict({123456: x, "b": 2, "extra": 0})
+        for reverse, frames in ((False, 1), (False, 1), (True, 2), (True, 2)):
+            key = int("123456")
+            dst = {"keep": 1, key: 0} if reverse else {key: 0, "keep": 1}
+            expected = [*dst, "b", "extra"]
+            result, value = compiled(dst, src)
+            self.assertIsNone(result)
+            keys = list(dst)
+            self.assertEqual(keys, expected)
+            self.assertIs(keys[expected.index(key)], key)
+            self.assertEqual(value, x + 1)
+            self.assertIs(dst[key], x)
+            self.assertEqual(dst["extra"], 0 if entries is None else x + 1)
+            self.assertEqual(src["extra"], 0)
+            self.assertEqual(counter.frame_count, frames)
+
+    class FrozenSet(frozenset):
+        pass
+
+    @parametrize(
+        "snapshot",
+        [
+            subtest(tuple, name="iteration"),
+            subtest(lambda d: d.copy(), name="copy"),
+            subtest(lambda d: d | {}, name="union"),
+            subtest(lambda d: frozendict(d), name="freeze"),
+            subtest(dict.fromkeys, name="fromkeys"),
+            subtest(lambda d: [*d], name="unpack"),
+            subtest(FrozenSet, name="subclass"),
+        ],
+    )
+    def test_update_after_snapshot(self, snapshot):
+        @torch.compile(backend="eager")
+        def fn(dst, src):
+            before = snapshot(dst)
+            dst.update(src)
+            return dst[123456] + 1, next(iter(before)), next(iter(dst))
+
+        src = frozendict({123456: torch.ones(1)})
+        for _ in range(2):
+            key = int("123456")
+            value, before, after = fn({key: 0}, src)
+            self.assertEqual(value, src[key] + 1)
+            self.assertIs(before, after)
+            self.assertIs(after, key)
+
+    def test_update_expanded_keywords(self):
+        @torch.compile(backend="eager")
+        def fn(dst, src, kwargs):
+            dst.update(src, **kwargs)
+            return dst["a"] + 1
+
+        x = torch.ones(1)
+        for _ in range(2):
+            key = "".join(["dynamic", "key"])
+            dst = {}
+            self.assertEqual(fn(dst, frozendict(a=x), {key: x}), x + 1)
+            self.assertIs(list(dst)[-1], key)
+
+    def test_unpack_update(self):
+        def fn(x, dst, src):
+            return x + 1, {**dst, **src}
+
+        compiled = torch.compile(fn, backend="eager")
+        for _ in range(2):
+            key = int("123456")
+            _, result = compiled(torch.ones(1), {key: 1}, frozendict({123456: 2}))
+            self.assertIs(next(iter(result)), key)
+            self.assertEqual(result[key], 2)
 
     @parametrize(
         "op",
