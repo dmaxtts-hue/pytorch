@@ -1763,6 +1763,7 @@ class FrozenDictVariable(VariableTracker):
                 if (
                     kind is torch.Tensor
                     or kind is torch.nn.Parameter
+                    or kind is torch._frozendict
                     or kind is type(None)
                 ):
                     continue
